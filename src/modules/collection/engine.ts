@@ -1,12 +1,14 @@
 import type {
+  AccountStatus,
   AppEvent,
   CollectionItem,
   CollectionJob,
   CollectionSettings,
+  CollectionStepError,
   EntityId,
 } from '../../shared/domain';
 import type { DouyinLinkResolver } from '../../infrastructure/douyin/linkResolver';
-import type { XingtuGateway } from '../../infrastructure/xingtu/gateway';
+import { XingtuApiError, type XingtuGateway } from '../../infrastructure/xingtu/gateway';
 import type { ApplicationRepository } from '../../infrastructure/storage/repositories';
 import { AccountPool } from '../accounts/accountPool';
 
@@ -16,6 +18,10 @@ interface Runtime {
   status: 'running' | 'paused' | 'stopping';
   resumeWaiters: Array<() => void>;
 }
+
+type ProcessOutcome =
+  | { outcome: 'ok' | 'partial' | 'failed'; errors: CollectionStepError[] }
+  | { outcome: 'auth_expired' | 'rate_limited'; errors: CollectionStepError[] };
 
 export class CollectionEngine {
   private runtime: Runtime | null = null;
@@ -96,6 +102,7 @@ export class CollectionEngine {
     const items = this.repository
       .listCollectionItems(jobId)
       .filter((item) => !['ok', 'partial'].includes(item.status));
+    const maxAttempts = Math.max(1, this.repository.listAccounts().length);
     let cursor = 0;
 
     const worker = async (): Promise<void> => {
@@ -104,33 +111,101 @@ export class CollectionEngine {
         if (this.runtime?.controller.signal.aborted) break;
         const item = items[cursor++];
         if (!item) break;
-        const reservation = pool.reserve();
-        if (!reservation) {
-          this.repository.updateCollectionItem(item.id, {
-            status: 'failed',
-            errors: [{ step: 'account-pool', message: '没有可用账号或账号今日配额已耗尽', retryable: true }],
-          });
-          continue;
+
+        let sawAuthExpired = false;
+        let sawRateLimited = false;
+        let lastErrors: CollectionStepError[] = [];
+        let completedItem = false;
+
+        for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+          await this.waitIfPaused();
+          if (this.runtime?.controller.signal.aborted) break;
+          const reservation = pool.reserve();
+          if (!reservation) {
+            const message = sawAuthExpired
+              ? '所有可用账号登录态已失效，请重新通过方舟或星图登录'
+              : sawRateLimited
+                ? '所有可用账号触发星图风控验证，请降低并发、稍后重试或切换账号'
+                : '没有可用账号或账号今日配额已耗尽';
+            this.repository.updateCollectionItem(item.id, {
+              status: 'failed',
+              errors: lastErrors.length > 0 && (sawAuthExpired || sawRateLimited)
+                ? lastErrors
+                : [{ step: 'account-pool', message, retryable: !sawAuthExpired }],
+            });
+            completedItem = true;
+            this.emitState(jobId);
+            break;
+          }
+
+          let consumed = false;
+          let retryWithAnotherAccount = false;
+          try {
+            const result = await this.processItem(item, reservation.account.id, reservation.account.remark, settings);
+            if (result.outcome === 'ok' || result.outcome === 'partial') {
+              consumed = true;
+              completedItem = true;
+            } else if (result.outcome === 'failed') {
+              consumed = false;
+              completedItem = true;
+            } else if (result.outcome === 'auth_expired') {
+              sawAuthExpired = true;
+              lastErrors = result.errors;
+              this.markAccountStatus(pool, reservation.account.id, 'invalid');
+              retryWithAnotherAccount = true;
+            } else if (result.outcome === 'rate_limited') {
+              sawRateLimited = true;
+              lastErrors = result.errors;
+              this.markAccountStatus(pool, reservation.account.id, 'limited');
+              retryWithAnotherAccount = true;
+            }
+          } catch (error) {
+            const cancelled = error instanceof DOMException && error.name === 'AbortError';
+            if (!cancelled && error instanceof XingtuApiError && error.code === 'AUTH_EXPIRED') {
+              sawAuthExpired = true;
+              lastErrors = [{ step: 'auth', message: error.message, retryable: false }];
+              this.markAccountStatus(pool, reservation.account.id, 'invalid');
+              retryWithAnotherAccount = true;
+            } else if (!cancelled && error instanceof XingtuApiError && error.code === 'RATE_LIMITED') {
+              sawRateLimited = true;
+              lastErrors = [{ step: 'rate-limit', message: error.message, retryable: true }];
+              this.markAccountStatus(pool, reservation.account.id, 'limited');
+              retryWithAnotherAccount = true;
+            } else {
+              const retryable = !cancelled && !(error instanceof XingtuApiError && error.code === 'PERMISSION_DENIED');
+              this.repository.updateCollectionItem(item.id, {
+                status: cancelled ? 'cancelled' : 'failed',
+                errors: [
+                  {
+                    step: 'collection',
+                    message: error instanceof Error ? error.message : String(error),
+                    retryable,
+                  },
+                ],
+              });
+              completedItem = true;
+            }
+          } finally {
+            reservation.release(consumed);
+            this.emitState(jobId);
+          }
+
+          if (completedItem || !retryWithAnotherAccount || this.runtime?.controller.signal.aborted) {
+            break;
+          }
         }
 
-        let consumed = false;
-        try {
-          await this.processItem(item, reservation.account.id, reservation.account.remark, settings);
-          consumed = true;
-        } catch (error) {
-          const cancelled = error instanceof DOMException && error.name === 'AbortError';
+        if (!completedItem && !this.runtime?.controller.signal.aborted) {
           this.repository.updateCollectionItem(item.id, {
-            status: cancelled ? 'cancelled' : 'failed',
-            errors: [
-              {
-                step: 'collection',
-                message: error instanceof Error ? error.message : String(error),
-                retryable: !cancelled,
-              },
-            ],
+            status: 'failed',
+            errors: lastErrors.length > 0
+              ? lastErrors
+              : [{
+                  step: 'account-pool',
+                  message: sawAuthExpired ? '账号登录态已失效，请重新登录' : '采集失败',
+                  retryable: !sawAuthExpired,
+                }],
           });
-        } finally {
-          reservation.release(consumed);
           this.emitState(jobId);
         }
       }
@@ -152,7 +227,7 @@ export class CollectionEngine {
     accountId: string,
     accountRemark: string,
     settings: CollectionSettings,
-  ): Promise<void> {
+  ): Promise<ProcessOutcome> {
     const signal = this.runtime!.controller.signal;
     let authorId = item.authorId;
     let nickname = item.nickname;
@@ -167,7 +242,10 @@ export class CollectionEngine {
       if (search.notRegistered || !search.authorId) throw new Error('该达人未入驻星图');
       authorId = search.authorId;
       nickname = search.nickname;
+      item.authorId = authorId;
+      item.nickname = nickname;
       if (searchUrl !== item.sourceUrl) {
+        item.sourceUrl = searchUrl;
         this.repository.updateCollectionItem(item.id, { sourceUrl: searchUrl });
       }
     }
@@ -180,6 +258,24 @@ export class CollectionEngine {
       settings.fields,
       signal,
     );
+    if (result.authExpired) {
+      return { outcome: 'auth_expired', errors: result.errors };
+    }
+    if (result.rateLimited && result.status === 'failed') {
+      return { outcome: 'rate_limited', errors: result.errors };
+    }
+    if (result.status === 'failed') {
+      this.repository.updateCollectionItem(item.id, {
+        status: 'failed',
+        authorId,
+        nickname,
+        fans: '',
+        collectedAt: null,
+        errors: result.errors,
+      });
+      return { outcome: 'failed', errors: result.errors };
+    }
+
     const collectedAt = new Date().toISOString();
     const fans = String(result.data['粉丝数'] ?? '');
     this.repository.updateCollectionItem(item.id, {
@@ -191,6 +287,19 @@ export class CollectionEngine {
       errors: result.errors,
     });
     this.repository.saveSnapshot({ itemId: item.id, authorId, data: result.data, errors: result.errors });
+    return { outcome: result.status, errors: result.errors };
+  }
+
+  private markAccountStatus(pool: AccountPool, accountId: string, status: AccountStatus): void {
+    const updated = pool.markStatus(accountId, status);
+    if (typeof this.repository.updateAccountHealth === 'function') {
+      this.repository.updateAccountHealth(accountId, {
+        nickname: updated?.nickname ?? '',
+        grade: updated?.grade ?? 0,
+        status,
+      });
+    }
+    this.emit({ type: 'accounts.changed', accounts: this.repository.listAccounts() });
   }
 
   private async waitIfPaused(): Promise<void> {

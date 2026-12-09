@@ -1,4 +1,4 @@
-import type { AccountSummary, CollectionSettings } from '../../shared/domain';
+import type { AccountStatus, AccountSummary, CollectionSettings } from '../../shared/domain';
 
 interface Reservation {
   account: AccountSummary;
@@ -44,5 +44,12 @@ export class AccountPool {
       };
     }
     return null;
+  }
+
+  markStatus(accountId: string, status: AccountStatus): AccountSummary | null {
+    const account = this.accounts.find((entry) => entry.id === accountId);
+    if (!account) return null;
+    account.status = status;
+    return account;
   }
 }

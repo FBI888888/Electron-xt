@@ -3,6 +3,18 @@ import https from 'node:https';
 import { join } from 'node:path';
 import type { CollectField, CollectionStepError } from '../../shared/domain';
 
+export type XingtuErrorCode = 'AUTH_EXPIRED' | 'RATE_LIMITED' | 'PERMISSION_DENIED' | 'API_ERROR';
+
+export class XingtuApiError extends Error {
+  constructor(
+    public readonly code: XingtuErrorCode,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'XingtuApiError';
+  }
+}
+
 export interface AccountCheckResult {
   nickname: string;
   grade: number;
@@ -18,6 +30,8 @@ export interface AuthorCollectionResult {
   status: 'ok' | 'partial' | 'failed';
   data: Record<string, unknown>;
   errors: CollectionStepError[];
+  authExpired?: boolean;
+  rateLimited?: boolean;
 }
 
 export interface XingtuGateway {
@@ -39,7 +53,11 @@ interface LegacyResult {
   notRegistered?: boolean;
   data?: Record<string, unknown>;
   errors?: string[];
+  stepErrors?: CollectionStepError[];
   hasErrors?: boolean;
+  authExpired?: boolean;
+  rateLimited?: boolean;
+  errorCode?: string;
 }
 
 interface LegacyXingtuApi {
@@ -73,6 +91,14 @@ const requestJson = <T>(options: https.RequestOptions, signal?: AbortSignal): Pr
         body += chunk;
       });
       response.on('end', () => {
+        if (response.headers['bdturing-verify'] || response.headers['x-vc-bdturing-parameters']) {
+          reject(new XingtuApiError('RATE_LIMITED', '触发星图风控验证，请稍后重试'));
+          return;
+        }
+        if (String(response.headers['x-tt-agw-login'] ?? '') === '1' || response.statusCode === 401) {
+          reject(new XingtuApiError('AUTH_EXPIRED', '账号登录态已失效，请重新登录'));
+          return;
+        }
         if (response.statusCode !== 200) {
           reject(new Error(`星图服务返回 HTTP ${response.statusCode ?? 0}`));
           return;
@@ -121,6 +147,9 @@ export const createXingtuGateway = (): XingtuGateway => ({
       signal,
     );
     if (response.base_resp?.status_code !== 0) {
+      if (response.base_resp?.status_code === 11001) {
+        throw new XingtuApiError('AUTH_EXPIRED', response.base_resp.status_message || '账号登录态已失效，请重新登录');
+      }
       throw new Error(response.base_resp?.status_message || '账号验证失败');
     }
     return { nickname: response.name ?? '', grade: response.grade ?? 0 };
@@ -128,7 +157,18 @@ export const createXingtuGateway = (): XingtuGateway => ({
 
   async searchAuthor(url, cookies, signal) {
     const result = await withAbort(loadLegacyApi().searchAuthorByDouyinUrl(url, cookies), signal);
-    if (!result.success) throw new Error(result.message || '未找到星图达人');
+    if (!result.success) {
+      if (result.authExpired) {
+        throw new XingtuApiError('AUTH_EXPIRED', result.message || '账号登录态已失效，请重新登录');
+      }
+      if (result.rateLimited) {
+        throw new XingtuApiError('RATE_LIMITED', result.message || '触发星图风控验证，请稍后重试');
+      }
+      if (result.errorCode === 'PERMISSION_OR_NOT_FOUND') {
+        throw new XingtuApiError('PERMISSION_DENIED', result.message || '权益等级不足或达人不存在');
+      }
+      throw new Error(result.message || '未找到星图达人');
+    }
     return {
       authorId: result.authorId ?? '',
       nickname: result.nickName ?? '',
@@ -139,16 +179,24 @@ export const createXingtuGateway = (): XingtuGateway => ({
   async collectAuthor(authorId, cookies, fields, signal) {
     const selected = Object.fromEntries(fields.map((field) => [field, true]));
     const result = await withAbort(loadLegacyApi().collectBloggerData(authorId, cookies, selected), signal);
-    const errors = (result.errors ?? []).map((message) => ({
-      step: message.split(':', 1)[0] || 'unknown',
-      message,
-      retryable: true,
-    }));
+    const errors = result.stepErrors?.length
+      ? result.stepErrors.map((entry) => ({
+          step: entry.step,
+          message: entry.message,
+          retryable: entry.retryable,
+        }))
+      : (result.errors ?? []).map((message) => ({
+          step: message.split(':', 1)[0] || 'unknown',
+          message,
+          retryable: true,
+        }));
     const data = result.data ?? {};
     const usefulFieldCount = Object.keys(data).filter((key) => key !== 'authorId' && key !== '采集错误').length;
-    if (!result.success || usefulFieldCount === 0) {
-      return { status: 'failed', data, errors };
+    const authExpired = Boolean(result.authExpired);
+    const rateLimited = Boolean(result.rateLimited);
+    if (authExpired || !result.success || usefulFieldCount === 0) {
+      return { status: 'failed', data, errors, authExpired, rateLimited };
     }
-    return { status: result.hasErrors || errors.length > 0 ? 'partial' : 'ok', data, errors };
+    return { status: result.hasErrors || errors.length > 0 ? 'partial' : 'ok', data, errors, authExpired, rateLimited };
   },
 });

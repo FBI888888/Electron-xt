@@ -4,6 +4,7 @@ import type { XingtuGateway } from '../src/infrastructure/xingtu/gateway';
 import type { ApplicationRepository } from '../src/infrastructure/storage/repositories';
 import { CollectionEngine } from '../src/modules/collection/engine';
 import type {
+  AccountStatus,
   AccountSummary,
   AppEvent,
   CollectionItem,
@@ -44,11 +45,14 @@ const account: AccountSummary = {
 
 class MemoryRepository {
   readonly snapshots: Array<Omit<CollectionSnapshot, 'createdAt'>> = [];
+  readonly consumedByAccount = new Map<string, number>();
   consumed = 0;
+  accounts: AccountSummary[];
   job: CollectionJob;
   items: CollectionItem[];
 
-  constructor(itemCount: number) {
+  constructor(itemCount: number, accounts: AccountSummary[] = [{ ...account, quota: { ...account.quota } }]) {
+    this.accounts = accounts.map((entry) => ({ ...entry, quota: { ...entry.quota } }));
     this.job = {
       id: 'job-1',
       name: '测试任务',
@@ -82,11 +86,21 @@ class MemoryRepository {
   }
 
   listAccounts(): AccountSummary[] {
-    return [{ ...account, quota: { ...account.quota } }];
+    return this.accounts.map((entry) => ({ ...entry, quota: { ...entry.quota } }));
   }
 
-  incrementAccountUsage(): void {
+  updateAccountHealth(id: string, details: { nickname: string; grade: number; status: AccountStatus }): AccountSummary {
+    const found = this.accounts.find((entry) => entry.id === id);
+    if (!found) throw new Error('账号不存在');
+    found.status = details.status;
+    if (details.nickname) found.nickname = details.nickname;
+    if (details.grade) found.grade = details.grade;
+    return { ...found, quota: { ...found.quota } };
+  }
+
+  incrementAccountUsage(accountId: string): void {
     this.consumed += 1;
+    this.consumedByAccount.set(accountId, (this.consumedByAccount.get(accountId) ?? 0) + 1);
   }
 
   updateJobStatus(_id: string, status: JobStatus): CollectionJob {
@@ -113,8 +127,8 @@ class MemoryRepository {
     return { ...item, errors: [...item.errors] };
   }
 
-  getAccountCookies(): string {
-    return 'session=test-cookie';
+  getAccountCookies(accountId: string): string {
+    return `session=${accountId}`;
   }
 
   saveSnapshot(snapshot: Omit<CollectionSnapshot, 'createdAt'>): void {
@@ -262,5 +276,124 @@ describe('CollectionEngine', () => {
     expect(repository.job.status).toBe('cancelled');
     expect(repository.items[0]?.status).toBe('cancelled');
     expect(repository.consumed).toBe(0);
+  });
+
+  it('账号登录失效时标记账号 invalid、不扣配额，并自动切换到下一个健康账号', async () => {
+    const acc1: AccountSummary = { ...account, id: 'account-1', remark: '失效账号' };
+    const acc2: AccountSummary = { ...account, id: 'account-2', remark: '健康账号' };
+    const repository = new MemoryRepository(1, [acc1, acc2]);
+    const events: AppEvent[] = [];
+    const gateway: XingtuGateway = {
+      checkAccount: async () => ({ nickname: 'tester', grade: 5 }),
+      searchAuthor: async () => ({ authorId: 'author-1', nickname: '达人', notRegistered: false }),
+      collectAuthor: async (_authorId, cookies) => {
+        if (cookies.includes('account-1')) {
+          return {
+            status: 'failed',
+            data: { authorId: 'author-1' },
+            errors: [{ step: 'getAuthorBaseInfo', message: 'getAuthorBaseInfo: 用户未登录(11001)', retryable: false }],
+            authExpired: true,
+          };
+        }
+        return {
+          status: 'ok',
+          data: { 达人昵称: '学长说车', 粉丝数: 597773 },
+          errors: [],
+        };
+      },
+    };
+    const engine = createEngine(repository, gateway, events);
+
+    await engine.start(repository.job.id);
+    await waitFor(() => !engine.isRunning());
+
+    expect(repository.accounts[0]?.status).toBe('invalid');
+    expect(repository.accounts[1]?.status).toBe('healthy');
+    expect(repository.consumedByAccount.get('account-1') ?? 0).toBe(0);
+    expect(repository.consumedByAccount.get('account-2')).toBe(1);
+    expect(repository.items[0]).toMatchObject({ status: 'ok', nickname: '学长说车', accountRemark: '健康账号' });
+    expect(repository.snapshots).toHaveLength(1);
+    expect(events.some((event) => event.type === 'accounts.changed')).toBe(true);
+  });
+
+  it('唯一账号登录失效时不写空快照也不扣配额，任务以失败结束', async () => {
+    const repository = new MemoryRepository(1);
+    const gateway: XingtuGateway = {
+      checkAccount: async () => ({ nickname: 'tester', grade: 1 }),
+      searchAuthor: async () => ({ authorId: 'author-1', nickname: '达人', notRegistered: false }),
+      collectAuthor: async () => ({
+        status: 'failed',
+        data: { authorId: 'author-1' },
+        errors: [{ step: 'getAuthorBaseInfo', message: 'getAuthorBaseInfo: 用户未登录(11001)', retryable: false }],
+        authExpired: true,
+      }),
+    };
+    const engine = createEngine(repository, gateway);
+
+    await engine.start(repository.job.id);
+    await waitFor(() => !engine.isRunning());
+
+    expect(repository.accounts[0]?.status).toBe('invalid');
+    expect(repository.consumed).toBe(0);
+    expect(repository.snapshots).toHaveLength(0);
+    expect(repository.items[0]?.status).toBe('failed');
+    expect(repository.job.status).toBe('failed');
+  });
+
+  it('采集全部字段失败时不写空快照也不扣减配额', async () => {
+    const repository = new MemoryRepository(1);
+    const gateway: XingtuGateway = {
+      checkAccount: async () => ({ nickname: 'tester', grade: 5 }),
+      searchAuthor: async () => ({ authorId: 'author-1', nickname: '达人', notRegistered: false }),
+      collectAuthor: async () => ({
+        status: 'failed',
+        data: { authorId: 'author-1', 采集错误: 'getAuthorBaseInfo: 失败' },
+        errors: [{ step: 'getAuthorBaseInfo', message: 'getAuthorBaseInfo: 失败', retryable: true }],
+      }),
+    };
+    const engine = createEngine(repository, gateway);
+
+    await engine.start(repository.job.id);
+    await waitFor(() => !engine.isRunning());
+
+    expect(repository.consumed).toBe(0);
+    expect(repository.snapshots).toHaveLength(0);
+    expect(repository.items[0]?.status).toBe('failed');
+    expect(repository.items[0]?.errors[0]?.message).toContain('getAuthorBaseInfo');
+  });
+
+  it('触发风控限制时标记账号 limited 并切换下一个健康账号重试', async () => {
+    const acc1: AccountSummary = { ...account, id: 'account-1', remark: '风控账号' };
+    const acc2: AccountSummary = { ...account, id: 'account-2', remark: '备用账号' };
+    const repository = new MemoryRepository(1, [acc1, acc2]);
+    const gateway: XingtuGateway = {
+      checkAccount: async () => ({ nickname: 'tester', grade: 5 }),
+      searchAuthor: async () => ({ authorId: 'author-1', nickname: '达人', notRegistered: false }),
+      collectAuthor: async (_authorId, cookies) => {
+        if (cookies.includes('account-1')) {
+          return {
+            status: 'failed',
+            data: { authorId: 'author-1' },
+            errors: [{ step: 'getBusinessCardInfo', message: '触发星图风控验证(bdturing-verify)', retryable: true }],
+            rateLimited: true,
+          };
+        }
+        return {
+          status: 'ok',
+          data: { 达人昵称: '备用采得达人', 粉丝数: 1000 },
+          errors: [],
+        };
+      },
+    };
+    const engine = createEngine(repository, gateway);
+
+    await engine.start(repository.job.id);
+    await waitFor(() => !engine.isRunning());
+
+    expect(repository.accounts[0]?.status).toBe('limited');
+    expect(repository.accounts[1]?.status).toBe('healthy');
+    expect(repository.consumedByAccount.get('account-1') ?? 0).toBe(0);
+    expect(repository.consumedByAccount.get('account-2')).toBe(1);
+    expect(repository.items[0]).toMatchObject({ status: 'ok', nickname: '备用采得达人' });
   });
 });

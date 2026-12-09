@@ -23,24 +23,24 @@ function makeRequest(options, postData = null) {
                 if (data.length < 500) {
                     console.log(`[xingtuApi] 响应内容: ${data}`);
                 }
-                resolve({ statusCode: res.statusCode, data });
+                resolve({ statusCode: res.statusCode, headers: res.headers || {}, data });
             });
 
             res.on('aborted', () => {
                 console.error('[xingtuApi] 响应被中断(aborted)');
-                resolve({ statusCode: 0, error: '响应被中断' });
+                resolve({ statusCode: 0, headers: {}, error: '响应被中断' });
             });
         });
         
         req.on('error', (e) => {
             console.error(`[xingtuApi] 请求错误: ${e.message}`);
-            resolve({ statusCode: 0, error: e.message });
+            resolve({ statusCode: 0, headers: {}, error: e.message });
         });
         
         req.on('timeout', () => {
             console.error(`[xingtuApi] 请求超时`);
             req.destroy();
-            resolve({ statusCode: 0, error: '请求超时' });
+            resolve({ statusCode: 0, headers: {}, error: '请求超时' });
         });
 
         if (options && options.timeout) {
@@ -88,7 +88,10 @@ function formatDistributionData(items, options = {}) {
     const {
         decimals = 1,
         keyMap = null,
-        join = '、'
+        join = '、',
+        sortDesc = false,
+        limit = 0,
+        separator = ''
     } = options;
 
     if (!Array.isArray(items) || items.length === 0) return '';
@@ -103,7 +106,9 @@ function formatDistributionData(items, options = {}) {
 
     const values = parsed.map(p => p.value);
     const sum = values.reduce((a, b) => a + b, 0);
-    if (sum <= 0) return parsed.map(p => `${p.key}:${p.value}`).join(join);
+    const ordered = sortDesc ? [...parsed].sort((a, b) => b.value - a.value) : parsed;
+    const sliced = limit > 0 ? ordered.slice(0, limit) : ordered;
+    if (sum <= 0) return sliced.map(p => `${p.key}:${p.value}`).join(join);
 
     // 判断是比例(0-1)、百分比(0-100)还是数量
     let mode = 'count';
@@ -113,14 +118,114 @@ function formatDistributionData(items, options = {}) {
         mode = 'percent';
     }
 
-    return parsed.map(p => {
+    return sliced.map(p => {
         const pct = mode === 'ratio'
             ? p.value * 100
             : mode === 'percent'
                 ? p.value
                 : (p.value / sum) * 100;
-        return `${p.key}${pct.toFixed(decimals)}%`;
+        return `${p.key}${separator}${pct.toFixed(decimals)}%`;
     }).join(join);
+}
+
+function parseStringList(value) {
+    if (Array.isArray(value)) {
+        return value.map((item) => String(item).trim()).filter(Boolean);
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        if (!trimmed) return [];
+        if (trimmed.startsWith('[')) {
+            try {
+                const parsed = JSON.parse(trimmed);
+                if (Array.isArray(parsed)) {
+                    return parsed.map((item) => String(item).trim()).filter(Boolean);
+                }
+            } catch {
+                // Fall back to treating non-JSON string as a single label.
+            }
+        }
+        return [trimmed];
+    }
+    return [];
+}
+
+function parseApiResponse(response, apiName, fallbackMessage) {
+    if (!response || response.statusCode === 0) {
+        return { success: false, message: response?.error || '网络请求失败', errorCode: 'NETWORK' };
+    }
+
+    const headers = response.headers || {};
+    if (headers['bdturing-verify'] || headers['x-vc-bdturing-parameters']) {
+        return {
+            success: false,
+            message: '触发星图风控验证(bdturing-verify)，请降低并发、放慢频率或切换账号',
+            errorCode: 'RATE_LIMITED',
+            rateLimited: true
+        };
+    }
+
+    if (String(headers['x-tt-agw-login'] || '') === '1' || response.statusCode === 401) {
+        return {
+            success: false,
+            message: '账号登录态已失效，请重新登录星图或方舟',
+            errorCode: 'AUTH_EXPIRED',
+            authExpired: true,
+            nonRetryable: true
+        };
+    }
+
+    if (response.statusCode !== 200) {
+        return {
+            success: false,
+            message: `HTTP错误: ${response.statusCode}`,
+            errorCode: 'HTTP_ERROR',
+            nonRetryable: response.statusCode === 403
+        };
+    }
+
+    const parsed = safeJsonParse(response.data, apiName);
+    if (!parsed.success) {
+        return { success: false, message: parsed.error, errorCode: 'INVALID_JSON' };
+    }
+
+    const baseResp = parsed.result?.base_resp;
+    if (!baseResp || baseResp.status_code !== 0) {
+        const statusCode = baseResp?.status_code;
+        const statusMessage = String(baseResp?.status_message || '').trim();
+        if (statusCode === 11001 || /未登录|登录失效|请先登录/u.test(statusMessage)) {
+            return {
+                success: false,
+                message: statusMessage || '用户未登录(11001)',
+                errorCode: 'AUTH_EXPIRED',
+                authExpired: true,
+                nonRetryable: true
+            };
+        }
+        if (statusCode === 10003) {
+            return {
+                success: false,
+                message: statusMessage || '权益等级不足或达人不存在(10003)',
+                errorCode: 'PERMISSION_OR_NOT_FOUND',
+                nonRetryable: true
+            };
+        }
+        if (statusCode === 10004 || /频繁|限流|风控|验证码/u.test(statusMessage)) {
+            return {
+                success: false,
+                message: statusMessage || '触发星图频率限制，请稍后重试',
+                errorCode: 'RATE_LIMITED',
+                rateLimited: true
+            };
+        }
+        return {
+            success: false,
+            message: statusMessage ? `${fallbackMessage}: ${statusMessage}` : fallbackMessage,
+            errorCode: 'API_ERROR'
+        };
+    }
+
+    return { success: true, result: parsed.result };
 }
 
 /**
@@ -132,11 +237,13 @@ function formatDistributionData(items, options = {}) {
  */
 async function withRetry(apiCall, apiName, maxRetries = 3) {
     let lastError = null;
+    let lastResult = null;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
         try {
             if (attempt > 0) {
-                const base = 800;
-                const delay = Math.min(15000, base * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 200);
+                const delay = lastResult?.rateLimited
+                    ? 2000 + Math.floor(Math.random() * 800)
+                    : Math.min(15000, 800 * Math.pow(2, attempt - 1)) + Math.floor(Math.random() * 200);
                 console.log(`[${apiName}] 重试 ${attempt}/${maxRetries}，等待 ${delay}ms...`);
                 await sleep(delay);
             }
@@ -144,13 +251,20 @@ async function withRetry(apiCall, apiName, maxRetries = 3) {
             if (result.success) {
                 return result;
             }
-            // 如果返回失败但不是异常，记录错误并继续重试
+            lastResult = result;
             lastError = result.message || '未知错误';
+            if (result.nonRetryable || result.authExpired) {
+                return result;
+            }
+            if (result.rateLimited && attempt >= 1) {
+                return result;
+            }
             if (attempt < maxRetries) {
                 console.log(`[${apiName}] 请求失败: ${lastError}，准备重试...`);
             }
         } catch (e) {
             lastError = e.message;
+            lastResult = null;
             console.error(`[${apiName}] 异常: ${e.message}`);
             if (attempt >= maxRetries) {
                 return { success: false, message: lastError };
@@ -158,7 +272,14 @@ async function withRetry(apiCall, apiName, maxRetries = 3) {
         }
     }
     console.error(`[${apiName}] 已重试${maxRetries}次，最终失败: ${lastError}`);
-    return { success: false, message: lastError };
+    return {
+        success: false,
+        message: lastError,
+        errorCode: lastResult?.errorCode,
+        authExpired: Boolean(lastResult?.authExpired),
+        rateLimited: Boolean(lastResult?.rateLimited),
+        nonRetryable: Boolean(lastResult?.nonRetryable)
+    };
 }
 
 function getPostRequestOptions(path, cookies, postData) {
@@ -221,35 +342,24 @@ async function searchAuthorByDouyinUrl(douyinUrl, cookies) {
         const dataStr = JSON.stringify(postData);
         
         const response = await makeRequest(options, dataStr);
-        if (response.statusCode === 0) {
-            return { success: false, message: response.error || '网络请求失败' };
+        const checked = parseApiResponse(response, 'searchAuthorByDouyinUrl', '搜索达人失败');
+        if (!checked.success) {
+            return checked;
         }
-        if (response.statusCode !== 200) {
-            return { success: false, message: `HTTP错误: ${response.statusCode}` };
+
+        const result = checked.result;
+        const authors = result.authors || [];
+        if (authors.length > 0) {
+            const authorId = authors[0].attribute_datas?.id || authors[0].star_id;
+            const nickName = authors[0].attribute_datas?.nick_name || '';
+            return {
+                success: true,
+                authorId: authorId,
+                nickName: nickName
+            };
         }
-        
-        const parsed = safeJsonParse(response.data, 'searchAuthorByDouyinUrl');
-        if (!parsed.success) {
-            return { success: false, message: parsed.error };
-        }
-        
-        const result = parsed.result;
-        if (result.base_resp && result.base_resp.status_code === 0) {
-            const authors = result.authors || [];
-            if (authors.length > 0) {
-                const authorId = authors[0].attribute_datas?.id || authors[0].star_id;
-                const nickName = authors[0].attribute_datas?.nick_name || '';
-                return {
-                    success: true,
-                    authorId: authorId,
-                    nickName: nickName
-                };
-            }
-            // 达人未入驻星图，返回特殊状态，不触发重试
-            return { success: true, notRegistered: true, message: '无星图' };
-        }
-        
-        return { success: false, message: result.base_resp?.status_message || '搜索失败' };
+        // 达人未入驻星图，返回特殊状态，不触发重试
+        return { success: true, notRegistered: true, message: '无星图' };
     }, 'searchAuthorByDouyinUrl', 5);
 }
 
@@ -283,15 +393,27 @@ function formatWan(num) {
 }
 
 function formatPercent(num, decimals = 1) {
-    if (!num && num !== 0) return '';
+    if (num === undefined || num === null || num === '') return '';
     const n = parseFloat(num);
-    return (n * 100).toFixed(decimals) + '%';
+    return Number.isFinite(n) ? (n * 100).toFixed(decimals) + '%' : '';
 }
 
 function formatPercentFromInt(num, decimals = 1) {
-    if (!num && num !== 0) return '';
+    if (num === undefined || num === null || num === '') return '';
     const n = parseFloat(num);
-    return (n / 10).toFixed(decimals) + '%';
+    return Number.isFinite(n) ? (n / 100).toFixed(decimals) + '%' : '';
+}
+
+function formatDecimal(num, decimals = 2) {
+    if (num === undefined || num === null || num === '') return '';
+    const n = parseFloat(num);
+    return Number.isFinite(n) ? n.toFixed(decimals) : '';
+}
+
+function formatFenToYuan(num, decimals = 2) {
+    if (num === undefined || num === null || num === '') return '';
+    const n = parseFloat(num);
+    return Number.isFinite(n) ? (n / 100).toFixed(decimals) : '';
 }
 
 function formatSeconds(num) {
@@ -301,8 +423,9 @@ function formatSeconds(num) {
 }
 
 function formatGender(gender) {
-    if (gender === 1) return '男';
-    if (gender === 0) return '女';
+    const value = String(gender ?? '').trim();
+    if (value === '1') return '男';
+    if (value === '2') return '女';
     return '';
 }
 
@@ -311,73 +434,48 @@ function formatGender(gender) {
 /**
  * 获取博主个人信息
  */
-async function getAuthorBaseInfo(authorId, cookies, retryCount = 0) {
+async function getAuthorBaseInfo(authorId, cookies) {
     const apiName = 'getAuthorBaseInfo';
-    const maxRetries = 3;
     const path = `/gw/api/author/get_author_base_info?o_author_id=${authorId}&platform_source=1&platform_channel=1&recommend=true&need_sec_uid=true&need_linkage_info=true`;
     const options = getRequestOptions(path, cookies);
     
     try {
-        console.log(`[${apiName}] 开始请求 authorId=${authorId}${retryCount > 0 ? ` (重试 ${retryCount}/${maxRetries})` : ''}`);
+        console.log(`[${apiName}] 开始请求 authorId=${authorId}`);
         const response = await makeRequest(options);
         console.log(`[${apiName}] 响应状态码: ${response.statusCode}`);
-        
-        if (response.statusCode === 200) {
-            if (!response.data || response.data.length === 0) {
-                // 响应为空时进行重试
-                if (retryCount < maxRetries) {
-                    const delay = 500 * (retryCount + 1);
-                    console.log(`[${apiName}] 响应数据为空，${delay}ms后重试...`);
-                    await sleep(delay);
-                    return getAuthorBaseInfo(authorId, cookies, retryCount + 1);
-                }
-                console.error(`[${apiName}] 响应数据为空，已重试${maxRetries}次`);
-                return { success: false, message: '响应数据为空' };
-            }
-            
-            let result;
-            try {
-                result = JSON.parse(response.data);
-            } catch (parseErr) {
-                console.error(`[${apiName}] JSON解析失败: ${parseErr.message}, 数据前100字符: ${response.data.substring(0, 100)}`);
-                return { success: false, message: `JSON解析失败: ${parseErr.message}` };
-            }
-            
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const tagsRelation = result.tags_relation || {};
-                let tagsStr = '';
-                for (const [key, values] of Object.entries(tagsRelation)) {
-                    if (Array.isArray(values)) {
-                        tagsStr += `${key}-${values.join(',')}; `;
-                    }
-                }
-                
-                console.log(`[${apiName}] 成功获取数据`);
-                return {
-                    success: true,
-                    data: {
-                        '达人昵称': result.nick_name || '',
-                        '归属地': `${result.province || ''}${result.city || ''}`,
-                        '性别': formatGender(result.gender),
-                        '抖音ID': result.short_id || result.unique_id || '',
-                        '抖音主页': result.sec_uid ? `https://www.douyin.com/user/${result.sec_uid}` : '',
-                        'MCN机构': result.mcn_name || '',
-                        '达人类型': tagsStr.trim(),
-                        '内容主题': (result.content_theme_labels || []).join('、'),
-                        '粉丝数': result.follower || '',
-                        '平均播放': result.avg_play || '',
-                        '最低报价': result.lowest_price || '',
-                        '是否明星': result.is_star ? '是' : '否',
-                        '达人等级': result.grade || '',
-                        '电商开通': result.e_commerce_enable ? '是' : '否',
-                        '风格标签': (result.tags_author_style || []).join('、')
-                    }
-                };
-            } else {
-                console.error(`[${apiName}] API返回错误: ${result.base_resp?.status_message || '未知错误'}`);
+        const checked = parseApiResponse(response, apiName, '获取博主个人信息失败');
+        if (!checked.success) return checked;
+
+        const result = checked.result;
+        const tagsRelation = result.tags_relation || {};
+        let tagsStr = '';
+        for (const [key, values] of Object.entries(tagsRelation)) {
+            if (Array.isArray(values)) {
+                tagsStr += `${key}-${values.join(',')}; `;
             }
         }
-        return { success: false, message: '获取博主个人信息失败' };
+        
+        console.log(`[${apiName}] 成功获取数据`);
+        return {
+            success: true,
+            data: {
+                '达人昵称': result.nick_name || '',
+                '归属地': `${result.province || ''}${result.city || ''}`,
+                '性别': formatGender(result.gender),
+                '抖音ID': result.short_id || result.unique_id || '',
+                '抖音主页': result.sec_uid ? `https://www.douyin.com/user/${result.sec_uid}` : '',
+                'MCN机构': result.mcn_name || '',
+                '达人类型': tagsStr.trim(),
+                '内容主题': parseStringList(result.content_theme_labels).join('、'),
+                '粉丝数': result.follower || '',
+                '平均播放': result.avg_play || '',
+                '最低报价': result.lowest_price || '',
+                '是否明星': result.is_star ? '是' : '否',
+                '达人等级': result.grade || '',
+                '电商开通': result.e_commerce_enable ? '是' : '否',
+                '风格标签': parseStringList(result.tags_author_style).join('、')
+            }
+        };
     } catch (e) {
         console.error(`[${apiName}] 异常: ${e.message}`);
         return { success: false, message: e.message };
@@ -394,25 +492,20 @@ async function getBusinessCardInfo(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const parsed = safeJsonParse(response.data, apiName);
-            if (!parsed.success) return { success: false, message: parsed.error };
-            const result = parsed.result;
-            
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const cardInfo = result.card_info || {};
-                return {
-                    success: true,
-                    data: {
-                        '个人介绍': cardInfo.self_intro || '',
-                        '粉丝数': cardInfo.follower || '',
-                        '微信号': cardInfo.wechat || '',
-                        '合作品牌': cardInfo.cooperation_brand || ''
-                    }
-                };
+        const checked = parseApiResponse(response, apiName, '获取商业卡片信息失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const cardInfo = result.card_info || {};
+        return {
+            success: true,
+            data: {
+                '个人介绍': cardInfo.self_intro || '',
+                '粉丝数': cardInfo.follower || '',
+                'MCN机构': cardInfo.mcn_info?.mcn_name || '',
+                '微信号': cardInfo.wechat || '',
+                '合作品牌': cardInfo.cooperation_brand || ''
             }
-        }
-        return { success: false, message: '获取商业卡片信息失败' };
+        };
     } catch (e) {
         console.error(`[${apiName}] 异常: ${e.message}`);
         return { success: false, message: e.message };
@@ -429,22 +522,16 @@ async function getMonthlyLinkCount(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const parsed = safeJsonParse(response.data, apiName);
-            if (!parsed.success) return { success: false, message: parsed.error };
-            const result = parsed.result;
-            
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                return {
-                    success: true,
-                    data: {
-                        '月连接用户数': formatWan(result.link_cnt),
-                        '发布视频数': result.release_videos_cnt || 0
-                    }
-                };
+        const checked = parseApiResponse(response, apiName, '获取月连接用户数失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        return {
+            success: true,
+            data: {
+                '月连接用户数': result.link_cnt ?? '',
+                '发布视频数': result.release_videos_cnt || 0
             }
-        }
-        return { success: false, message: '获取月连接用户数失败' };
+        };
     } catch (e) {
         console.error(`[${apiName}] 异常: ${e.message}`);
         return { success: false, message: e.message };
@@ -461,22 +548,16 @@ async function getMonthlyFansGrowth(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const parsed = safeJsonParse(response.data, apiName);
-            if (!parsed.success) return { success: false, message: parsed.error };
-            const result = parsed.result;
-            
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const rate = parseFloat(result.fans_growth_rate_30d || 0);
-                return {
-                    success: true,
-                    data: {
-                        '月涨粉率': (rate * 100).toFixed(2) + '%'
-                    }
-                };
+        const checked = parseApiResponse(response, apiName, '获取月涨粉率失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const rate = parseFloat(result.fans_growth_rate_30d || 0);
+        return {
+            success: true,
+            data: {
+                '月涨粉率': (rate * 100).toFixed(2) + '%'
             }
-        }
-        return { success: false, message: '获取月涨粉率失败' };
+        };
     } catch (e) {
         console.error(`[${apiName}] 异常: ${e.message}`);
         return { success: false, message: e.message };
@@ -493,51 +574,51 @@ async function getMarketingInfo(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const parsed = safeJsonParse(response.data, apiName);
-            if (!parsed.success) return { success: false, message: parsed.error };
-            const result = parsed.result;
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const priceInfo = result.price_info || [];
-                let price1_20 = '', price21_60 = '', price60plus = '';
-                const otherPrices = [];
-                
-                for (const item of priceInfo) {
-                    if (!item.enable) continue;
-                    if (item.desc === '1-20s视频') {
-                        price1_20 = item.price || '';
-                    } else if (item.desc === '21-60s视频') {
-                        price21_60 = item.price || '';
-                    } else if (item.desc === '60s以上视频') {
-                        price60plus = item.price || '';
-                    } else if (item.price) {
-                        otherPrices.push(`${item.desc}:${item.price}`);
-                    }
-                }
-                
-                const namedPrices = {};
-                for (const item of priceInfo) {
-                    if (!item.enable || !item.desc || !item.price) continue;
-                    namedPrices[`报价-${item.desc}`] = item.price;
-                }
-                const hotList = (result.hot_list_ranks || []).map((item) =>
-                    `${item.hot_list_name || ''}${item.industry_name ? '·' + item.industry_name : ''}${item.rank_level ? '·第' + item.rank_level + '名' : ''}`
-                ).filter(Boolean).join('、');
-                return {
-                    success: true,
-                    data: {
-                        '行业标签': (result.industry_tags || []).join('、'),
-                        '报价-1-20s视频': price1_20,
-                        '报价-21-60s视频': price21_60,
-                        '报价-60s以上视频': price60plus,
-                        '其他报价': otherPrices.join('、'),
-                        '热门榜单': hotList,
-                        ...namedPrices
-                    }
-                };
+        const checked = parseApiResponse(response, apiName, '获取合作报价失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const priceInfo = result.price_info || [];
+        let price1_20 = '', price21_60 = '', price60plus = '';
+        const otherPrices = [];
+        
+        for (const item of priceInfo) {
+            if (!item.enable) continue;
+            const videoType = Number(item.video_type);
+            const matched1_20 = item.desc === '1-20s视频' || videoType === 1;
+            const matched21_60 = item.desc === '21-60s视频' || videoType === 2;
+            const matched60Plus = item.desc === '60s以上视频' || videoType === 71 || videoType === 3;
+            if (matched1_20 && !price1_20) {
+                price1_20 = item.price || '';
+            } else if (matched21_60 && !price21_60) {
+                price21_60 = item.price || '';
+            } else if (matched60Plus && !price60plus) {
+                price60plus = item.price || '';
+            }
+            if (!['1-20s视频', '21-60s视频', '60s以上视频'].includes(item.desc) && item.price) {
+                otherPrices.push(`${item.desc}:${item.price}`);
             }
         }
-        return { success: false, message: '获取合作报价失败' };
+        
+        const namedPrices = {};
+        for (const item of priceInfo) {
+            if (!item.enable || !item.desc || !item.price) continue;
+            namedPrices[`报价-${item.desc}`] = item.price;
+        }
+        const hotList = (result.hot_list_ranks || []).map((item) =>
+            `${item.hot_list_name || ''}${item.industry_name ? '·' + item.industry_name : ''}${item.rank_level ? '·第' + item.rank_level + '名' : ''}`
+        ).filter(Boolean).join('、');
+        return {
+            success: true,
+            data: {
+                '行业标签': parseStringList(result.industry_tags).join('、'),
+                '报价-1-20s视频': price1_20,
+                '报价-21-60s视频': price21_60,
+                '报价-60s以上视频': price60plus,
+                '其他报价': otherPrices.join('、'),
+                '热门榜单': hotList,
+                ...namedPrices
+            }
+        };
     } catch (e) {
         console.error(`[${apiName}] 异常: ${e.message}`);
         return { success: false, message: e.message };
@@ -563,29 +644,23 @@ async function getSpreadInfo(authorId, cookies, type, onlyAssign, range) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const parsed = safeJsonParse(response.data, apiName);
-            if (!parsed.success) return { success: false, message: parsed.error };
-            const result = parsed.result;
-            
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const playMid = result.item_rate?.play_mid?.value || result.play_mid || 0;
-                return {
-                    success: true,
-                    data: {
-                        [`${prefix}-播放量中位数`]: formatWan(playMid),
-                        [`${prefix}-完播率`]: formatPercentFromInt(result.play_over_rate?.value),
-                        [`${prefix}-互动率`]: formatPercentFromInt(result.interact_rate?.value),
-                        [`${prefix}-发布作品`]: result.item_num || '',
-                        [`${prefix}-平均时长`]: formatSeconds(result.avg_duration),
-                        [`${prefix}-平均点赞`]: result.like_avg || '',
-                        [`${prefix}-平均评论`]: result.comment_avg || '',
-                        [`${prefix}-平均转发`]: result.share_avg || ''
-                    }
-                };
+        const checked = parseApiResponse(response, apiName, '获取传播价值数据失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const playMid = result.item_rate?.play_mid?.value || result.play_mid || 0;
+        return {
+            success: true,
+            data: {
+                [`${prefix}-播放量中位数`]: formatWan(playMid),
+                [`${prefix}-完播率`]: formatPercentFromInt(result.play_over_rate?.value),
+                [`${prefix}-互动率`]: formatPercentFromInt(result.interact_rate?.value),
+                [`${prefix}-发布作品`]: result.item_num || '',
+                [`${prefix}-平均时长`]: formatSeconds(result.avg_duration),
+                [`${prefix}-平均点赞`]: result.like_avg || '',
+                [`${prefix}-平均评论`]: result.comment_avg || '',
+                [`${prefix}-平均转发`]: result.share_avg || ''
             }
-        }
-        return { success: false, message: '获取传播价值数据失败' };
+        };
     } catch (e) {
         console.error(`[${apiName}] 异常: ${e.message}`);
         return { success: false, message: e.message };
@@ -601,25 +676,27 @@ async function getCommerceSpreadInfo(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                return {
-                    success: true,
-                    data: {
-                        '效果预估-预期CPM-1-20s视频': parseFloat(result.cpm_1_20 || 0).toFixed(2),
-                        '效果预估-预期CPE-1-20s视频': parseFloat(result.cpe_1_20 || 0).toFixed(2),
-                        '效果预估-预期CPM-20-60s视频': parseFloat(result.cpm_20_60 || 0).toFixed(2),
-                        '效果预估-预期CPE-20-60s视频': parseFloat(result.cpe_20_60 || 0).toFixed(2),
-                        '效果预估-预期CPM-60s以上视频': parseFloat(result.cpm_60 || 0).toFixed(2),
-                        '效果预估-预期CPE-60s以上视频': parseFloat(result.cpe_60 || 0).toFixed(2),
-                        '效果预估-预期播放量': formatWan(result.vv),
-                        '效果预估-爆文率': (parseFloat(result.platform_hot_rate || 0) * 100) + '%'
-                    }
-                };
+        const checked = parseApiResponse(response, 'getCommerceSpreadInfo', '获取效果预估失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        return {
+            success: true,
+            data: {
+                '效果预估-预期CPM-1-20s视频': formatDecimal(result.cpm_1_20),
+                '效果预估-预期CPE-1-20s视频': formatDecimal(result.cpe_1_20),
+                '效果预估-预期CPM-20-60s视频': formatDecimal(result.cpm_20_60),
+                '效果预估-预期CPE-20-60s视频': formatDecimal(result.cpe_20_60),
+                '效果预估-预期CPM-60s以上视频': formatDecimal(result.cpm_60),
+                '效果预估-预期CPE-60s以上视频': formatDecimal(result.cpe_60),
+                '效果预估-预期播放量': formatWan(result.vv),
+                '效果预估-爆文率': formatPercent(result.platform_hot_rate, 1),
+                '效果预估-自然预期播放量': result.sn_vv ? formatWan(result.sn_vv) : '',
+                '效果预估-自然预期CPM-20-60s视频': formatDecimal(result.sn_cpm_20_60),
+                '效果预估-自然预期CPE-20-60s视频': formatDecimal(result.sn_cpe_20_60),
+                '效果预估-自然预期CPM-60s以上视频': formatDecimal(result.sn_cpm_60),
+                '效果预估-自然预期CPE-60s以上视频': formatDecimal(result.sn_cpe_60)
             }
-        }
-        return { success: false, message: '获取效果预估失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -635,21 +712,22 @@ async function getSeedInfo(authorId, cookies, range) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                return {
-                    success: true,
-                    data: {
-                        [`${prefix}-看后搜次数`]: result.avg_search_after_view_cnt || '',
-                        [`${prefix}-看后搜率`]: result.avg_search_after_view_rate || '',
-                        [`${prefix}-A3增长数`]: result.avg_a3_incr_cnt || '',
-                        [`${prefix}-进店成本`]: result.star_overflow_avg_enter_shop_cost || ''
-                    }
-                };
+        const checked = parseApiResponse(response, 'getSeedInfo', '获取种草价值失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        return {
+            success: true,
+            data: {
+                [`${prefix}-看后搜次数`]: result.avg_search_after_view_cnt || '',
+                [`${prefix}-看后搜率`]: result.avg_search_after_view_rate || '',
+                [`${prefix}-A3增长数`]: result.avg_a3_incr_cnt || '',
+                [`${prefix}-进店成本`]: result.star_overflow_avg_enter_shop_cost || '',
+                [`${prefix}-看后搜词点击率`]: result.search_word_ctr || '',
+                [`${prefix}-个人视频看后搜次数`]: result.personal_avg_search_after_view_cnt || '',
+                [`${prefix}-个人视频看后搜率`]: result.personal_avg_search_after_view_rate || '',
+                [`${prefix}-个人视频看后搜词点击率`]: result.personal_search_word_ctr || ''
             }
-        }
-        return { success: false, message: '获取种草价值失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -666,26 +744,23 @@ async function getConvertAbility(authorId, cookies, range) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                return {
-                    success: true,
-                    data: {
-                        [`${prefix}-相关视频数`]: result.related_video_cnt?.value || '',
-                        [`${prefix}-播放中位数`]: formatWan(result.video_vv_median?.value),
-                        [`${prefix}-组件点击量`]: result.component_click_cnt_range || '',
-                        [`${prefix}-组件点击率`]: result.component_click_rate_range || '',
-                        [`${prefix}-CPC`]: result.related_cpc_range || '',
-                        [`${prefix}-带货商品数`]: result.rec_product_cnt?.value || '',
-                        [`${prefix}-平均销售额`]: result.avg_sales_amount_range || '',
-                        [`${prefix}-带货商品价格`]: result.rec_product_price_range || '',
-                        [`${prefix}-GPM`]: result.gpm_range || ''
-                    }
-                };
+        const checked = parseApiResponse(response, 'getConvertAbility', '获取转化价值失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        return {
+            success: true,
+            data: {
+                [`${prefix}-相关视频数`]: result.related_video_cnt?.value || '',
+                [`${prefix}-播放中位数`]: formatWan(result.video_vv_median?.value),
+                [`${prefix}-组件点击量`]: result.component_click_cnt_range || '',
+                [`${prefix}-组件点击率`]: result.component_click_rate_range || '',
+                [`${prefix}-CPC`]: result.related_cpc_range || '',
+                [`${prefix}-带货商品数`]: result.rec_product_cnt?.value || '',
+                [`${prefix}-平均销售额`]: result.avg_sales_amount_range || '',
+                [`${prefix}-带货商品价格`]: result.rec_product_price_range || '',
+                [`${prefix}-GPM`]: result.gpm_range || ''
             }
-        }
-        return { success: false, message: '获取转化价值失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -701,29 +776,26 @@ async function getEcomStat(authorId, cookies, timePeriod) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const ecomStat = result.ecom_stat || {};
-                return {
-                    success: true,
-                    data: {
-                        [`${prefix}-成交GMV`]: ecomStat.gmv_range || '',
-                        [`${prefix}-成交订单数`]: ecomStat.pay_cnt_range || '',
-                        [`${prefix}-成交客单价`]: ecomStat.atv_range || '',
-                        [`${prefix}-达人带货等级`]: (ecomStat.author_level || '').replace(/"/g, ''),
-                        [`${prefix}-直播场次`]: ecomStat.ecom_live_cnt || '',
-                        [`${prefix}-直播天数`]: ecomStat.ecom_live_days || '',
-                        [`${prefix}-直播间曝光次数`]: formatWan(ecomStat.ecom_live_watch_cnt),
-                        [`${prefix}-直播间观看人数`]: formatWan(ecomStat.ecom_live_watch_ucnt),
-                        [`${prefix}-直播间观众平均看播次数`]: ecomStat.ecom_live_watch_apv || '',
-                        [`${prefix}-单小时直播间曝光次数`]: formatWan(ecomStat.ecom_live_show_cnt_ah),
-                        [`${prefix}-GPM`]: ecomStat.gpm_range || ''
-                    }
-                };
+        const checked = parseApiResponse(response, 'getEcomStat', '获取全部带货数据失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const ecomStat = result.ecom_stat || {};
+        return {
+            success: true,
+            data: {
+                [`${prefix}-成交GMV`]: ecomStat.gmv_range || '',
+                [`${prefix}-成交订单数`]: ecomStat.pay_cnt_range || '',
+                [`${prefix}-成交客单价`]: ecomStat.atv_range || '',
+                [`${prefix}-达人带货等级`]: (ecomStat.author_level || '').replace(/"/g, ''),
+                [`${prefix}-直播场次`]: ecomStat.ecom_live_cnt || '',
+                [`${prefix}-直播天数`]: ecomStat.ecom_live_days || '',
+                [`${prefix}-直播间曝光次数`]: formatWan(ecomStat.ecom_live_watch_cnt),
+                [`${prefix}-直播间观看人数`]: formatWan(ecomStat.ecom_live_watch_ucnt),
+                [`${prefix}-直播间观众平均看播次数`]: ecomStat.ecom_live_watch_apv || '',
+                [`${prefix}-单小时直播间曝光次数`]: formatWan(ecomStat.ecom_live_show_cnt_ah),
+                [`${prefix}-GPM`]: ecomStat.gpm_range || ''
             }
-        }
-        return { success: false, message: '获取全部带货数据失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -739,36 +811,33 @@ async function getLatestVideos(authorId, cookies, onlyAssign) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const allItems = [...(result.latest_item_info || []), ...(result.latest_star_item_info || [])];
-                const personalItems = result.latest_item_info || [];
-                const starItems = result.latest_star_item_info || [];
-                
-                const calcStats = (items, field) => {
-                    if (items.length === 0) return { min: 0, max: 0, avg: 0 };
-                    const values = items.map(i => i[field] || 0);
-                    return {
-                        min: Math.min(...values),
-                        max: Math.max(...values),
-                        avg: Math.round(values.reduce((a, b) => a + b, 0) / values.length)
-                    };
-                };
-                
-                const data = {};
-                for (const [label, items] of [['全部', allItems], ['个人视频', personalItems], ['星图视频', starItems]]) {
-                    for (const field of ['play', 'like', 'comment', 'share']) {
-                        const fieldName = { play: '播放量', like: '点赞量', comment: '评论量', share: '转发量' }[field];
-                        const stats = calcStats(items, field);
-                        data[`${prefix}-${label}-${fieldName}`] = `最低:${stats.min} 最高:${stats.max} 平均:${stats.avg}`;
-                    }
-                }
-                
-                return { success: true, data };
+        const checked = parseApiResponse(response, 'getLatestVideos', '获取最新视频表现失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const allItems = [...(result.latest_item_info || []), ...(result.latest_star_item_info || [])];
+        const personalItems = result.latest_item_info || [];
+        const starItems = result.latest_star_item_info || [];
+        
+        const calcStats = (items, field) => {
+            if (items.length === 0) return { min: 0, max: 0, avg: 0 };
+            const values = items.map(i => i[field] || 0);
+            return {
+                min: Math.min(...values),
+                max: Math.max(...values),
+                avg: Math.round(values.reduce((a, b) => a + b, 0) / values.length)
+            };
+        };
+        
+        const data = {};
+        for (const [label, items] of [['全部', allItems], ['个人视频', personalItems], ['星图视频', starItems]]) {
+            for (const field of ['play', 'like', 'comment', 'share']) {
+                const fieldName = { play: '播放量', like: '点赞量', comment: '评论量', share: '转发量' }[field];
+                const stats = calcStats(items, field);
+                data[`${prefix}-${label}-${fieldName}`] = `最低:${stats.min} 最高:${stats.max} 平均:${stats.avg}`;
             }
         }
-        return { success: false, message: '获取最新视频表现失败' };
+        
+        return { success: true, data };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -783,23 +852,20 @@ async function getContentTypeAnalysis(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const distribution = result.video_content_distribution || [];
-                const contentStr = distribution.map(item => 
-                    `${item.name}(${(item.proportion * 100).toFixed(0)}%)`
-                ).join('、');
-                
-                return {
-                    success: true,
-                    data: {
-                        '创作能力-内容类型分析': contentStr
-                    }
-                };
+        const checked = parseApiResponse(response, 'getContentTypeAnalysis', '获取内容类型分析失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const distribution = result.video_content_distribution || [];
+        const contentStr = distribution.map(item => 
+            `${item.name}(${(item.proportion * 100).toFixed(0)}%)`
+        ).join('、');
+        
+        return {
+            success: true,
+            data: {
+                '创作能力-内容类型分析': contentStr
             }
-        }
-        return { success: false, message: '获取内容类型分析失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -814,23 +880,20 @@ async function getCommentHotWords(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const tokens = result.hot_comment_tokens || [];
-                const hotWordsStr = tokens.map(item => 
-                    `${item.comment_token}(${item.hot_rate})`
-                ).join('、');
-                
-                return {
-                    success: true,
-                    data: {
-                        '创作能力-热词分析-评论热词': hotWordsStr
-                    }
-                };
+        const checked = parseApiResponse(response, 'getCommentHotWords', '获取评论热词失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const tokens = result.hot_comment_tokens || [];
+        const hotWordsStr = tokens.map(item => 
+            `${item.comment_token}(${item.hot_rate})`
+        ).join('、');
+        
+        return {
+            success: true,
+            data: {
+                '创作能力-热词分析-评论热词': hotWordsStr
             }
-        }
-        return { success: false, message: '获取评论热词失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -845,21 +908,18 @@ async function getContentHotWords(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const distribution = result.keyword_item_distribution || {};
-                const hotWordsStr = Object.entries(distribution).map(([k, v]) => `${k}(${v})`).join('、');
-                
-                return {
-                    success: true,
-                    data: {
-                        '创作能力-热词分析-内容热词': hotWordsStr
-                    }
-                };
+        const checked = parseApiResponse(response, 'getContentHotWords', '获取内容热词失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const distribution = result.keyword_item_distribution || {};
+        const hotWordsStr = Object.entries(distribution).map(([k, v]) => `${k}(${v})`).join('、');
+        
+        return {
+            success: true,
+            data: {
+                '创作能力-热词分析-内容热词': hotWordsStr
             }
-        }
-        return { success: false, message: '获取内容热词失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -874,29 +934,26 @@ async function getPlayletTheme(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const themeDistribution = result.theme_distribution || {};
-                const total = Object.values(themeDistribution).reduce((a, b) => a + parseInt(b), 0);
-                const themeStr = Object.entries(themeDistribution).map(([k, v]) => {
-                    const percent = total > 0 ? ((parseInt(v) / total) * 100).toFixed(1) : 0;
-                    return `${k}(${percent}%)`;
-                }).join('、');
-                
-                const personalDistribution = result.content_personal_distribution || {};
-                const keywordsStr = Object.keys(personalDistribution).join('、');
-                
-                return {
-                    success: true,
-                    data: {
-                        '创作能力-定制短剧题材分析': themeStr,
-                        '创作能力-定制短剧题材关键词': keywordsStr
-                    }
-                };
+        const checked = parseApiResponse(response, 'getPlayletTheme', '获取定制短剧题材分析失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const themeDistribution = result.theme_distribution || {};
+        const total = Object.values(themeDistribution).reduce((a, b) => a + parseInt(b), 0);
+        const themeStr = Object.entries(themeDistribution).map(([k, v]) => {
+            const percent = total > 0 ? ((parseInt(v) / total) * 100).toFixed(1) : 0;
+            return `${k}(${percent}%)`;
+        }).join('、');
+        
+        const personalDistribution = result.content_personal_distribution || {};
+        const keywordsStr = Object.keys(personalDistribution).join('、');
+        
+        return {
+            success: true,
+            data: {
+                '创作能力-定制短剧题材分析': themeStr,
+                '创作能力-定制短剧题材关键词': keywordsStr
             }
-        }
-        return { success: false, message: '获取定制短剧题材分析失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -1056,48 +1113,45 @@ async function getContractInfo(authorId, cookies, range) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                let industryCount = 0;
-                let orderAnalysis = '';
-                let vvAnalysis = '';
-                
-                try {
-                    const orderDistribution = JSON.parse(result.industry_order_distribution || '[]');
-                    industryCount = orderDistribution.length;
-                    orderAnalysis = orderDistribution.map(item => {
-                        const name = INDUSTRY_MAP[item.key] || item.key;
-                        const rate = (parseFloat(item.rate) * 100).toFixed(1) + '%';
-                        return `${name}(${rate})`;
-                    }).join('、');
-                } catch (e) {}
-                
-                try {
-                    const vvDistribution = JSON.parse(result.industry_vv_distribution || '[]');
-                    vvAnalysis = vvDistribution.map(item => {
-                        const name = INDUSTRY_MAP[item.key] || item.key;
-                        const rate = (parseFloat(item.rate) * 100).toFixed(1) + '%';
-                        return `${name}(${rate})`;
-                    }).join('、');
-                } catch (e) {}
-                
-                return {
-                    success: true,
-                    data: {
-                        [`${prefix}-48h消息回复率`]: formatPercent(result.message_reply_rate),
-                        [`${prefix}-信用分`]: result.new_credit_score || result.credit_score || '',
-                        [`${prefix}-合作行业数`]: industryCount,
-                        [`${prefix}-合作商单数`]: result.order_cnt || '',
-                        [`${prefix}-进行中任务数`]: result.process_order_cnt || '',
-                        [`${prefix}-最大同时进行任务数`]: result.max_process_order_cnt || '',
-                        [`${prefix}-合作行业商单分析`]: orderAnalysis,
-                        [`${prefix}-合作行业播放量分析`]: vvAnalysis
-                    }
-                };
+        const checked = parseApiResponse(response, 'getContractInfo', '获取履约能力失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        let industryCount = 0;
+        let orderAnalysis = '';
+        let vvAnalysis = '';
+        
+        try {
+            const orderDistribution = JSON.parse(result.industry_order_distribution || '[]');
+            industryCount = orderDistribution.length;
+            orderAnalysis = orderDistribution.map(item => {
+                const name = INDUSTRY_MAP[item.key] || item.key;
+                const rate = (parseFloat(item.rate) * 100).toFixed(1) + '%';
+                return `${name}(${rate})`;
+            }).join('、');
+        } catch (e) {}
+        
+        try {
+            const vvDistribution = JSON.parse(result.industry_vv_distribution || '[]');
+            vvAnalysis = vvDistribution.map(item => {
+                const name = INDUSTRY_MAP[item.key] || item.key;
+                const rate = (parseFloat(item.rate) * 100).toFixed(1) + '%';
+                return `${name}(${rate})`;
+            }).join('、');
+        } catch (e) {}
+        
+        return {
+            success: true,
+            data: {
+                [`${prefix}-48h消息回复率`]: formatPercent(result.message_reply_rate),
+                [`${prefix}-信用分`]: result.new_credit_score || result.credit_score || '',
+                [`${prefix}-合作行业数`]: industryCount,
+                [`${prefix}-合作商单数`]: result.order_cnt || '',
+                [`${prefix}-进行中任务数`]: result.process_order_cnt || '',
+                [`${prefix}-最大同时进行任务数`]: result.max_process_order_cnt || '',
+                [`${prefix}-合作行业商单分析`]: orderAnalysis,
+                [`${prefix}-合作行业播放量分析`]: vvAnalysis
             }
-        }
-        return { success: false, message: '获取履约能力失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -1112,26 +1166,23 @@ async function getLinkUserStruct(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const linkStruct = result.link_struct || {};
-                const total = linkStruct['5']?.value || 0;
-                const understand = linkStruct['1']?.value || 0;
-                const interest = linkStruct['2']?.value || 0;
-                const like = linkStruct['3']?.value || 0;
-                const follow = linkStruct['4']?.value || 0;
-                
-                return {
-                    success: true,
-                    data: {
-                        '连接用户-连接用户分布': `总数:${formatWan(total)}、了解:${formatWan(understand)}、兴趣:${formatWan(interest)}、喜欢:${formatWan(like)}、追随:${formatWan(follow)}`,
-                        '月深度用户数': formatWan(understand + interest + like)
-                    }
-                };
+        const checked = parseApiResponse(response, 'getLinkUserStruct', '获取连接用户分布失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const linkStruct = result.link_struct || {};
+        const total = linkStruct['5']?.value || 0;
+        const understand = linkStruct['1']?.value || 0;
+        const interest = linkStruct['2']?.value || 0;
+        const like = linkStruct['3']?.value || 0;
+        const follow = linkStruct['4']?.value || 0;
+        
+        return {
+            success: true,
+            data: {
+                '连接用户-连接用户分布': `总数:${formatWan(total)}、了解:${formatWan(understand)}、兴趣:${formatWan(interest)}、喜欢:${formatWan(like)}、追随:${formatWan(follow)}`,
+                '月深度用户数': formatWan(interest + like + follow)
             }
-        }
-        return { success: false, message: '获取连接用户分布失败' };
+        };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -1146,37 +1197,52 @@ async function getAudienceProfile(authorId, cookies) {
     
     try {
         const response = await makeRequest(options);
-        if (response.statusCode === 200) {
-            const result = JSON.parse(response.data);
-            if (result.base_resp && result.base_resp.status_code === 0) {
-                const distributions = result.distributions || [];
-                const data = {};
-                
-                for (const dist of distributions) {
-                    const typeDisplay = dist.type_display || '';
-                    const list = dist.distribution_list || [];
-                    
-                    // 性别分布需要特殊处理：female/male -> 女性/男性，且保留2位小数
-                    if (typeDisplay === '性别分布') {
-                        const genderKeyMap = { female: '女性', male: '男性' };
-                        const distStr = formatDistributionData(list, {
-                            decimals: 2,
-                            keyMap: genderKeyMap
-                        });
-                        data[`用户画像-${typeDisplay}`] = distStr;
-                    } else {
-                        // 其他分布：年龄、地域、兴趣、设备等，保留1位小数
-                        const distStr = formatDistributionData(list, {
-                            decimals: 1
-                        });
-                        data[`用户画像-${typeDisplay}`] = distStr;
-                    }
-                }
-                
-                return { success: true, data };
+        const checked = parseApiResponse(response, 'getAudienceProfile', '获取用户画像失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const distributions = result.distributions || [];
+        const data = {};
+        
+        for (const dist of distributions) {
+            const typeDisplay = dist.type_display || '';
+            const list = dist.distribution_list || [];
+            
+            // 性别分布需要特殊处理：female/male -> 女性/男性，且保留2位小数
+            if (typeDisplay === '性别分布') {
+                const genderKeyMap = { female: '女性', male: '男性' };
+                const distStr = formatDistributionData(list, {
+                    decimals: 2,
+                    keyMap: genderKeyMap,
+                    sortDesc: true
+                });
+                data[`用户画像-${typeDisplay}`] = distStr;
+            } else if (typeDisplay === '年龄分布') {
+                const distStr = formatDistributionData(list, {
+                    decimals: 1,
+                    separator: ':'
+                });
+                data[`用户画像-${typeDisplay}`] = distStr;
+            } else if (typeDisplay === '省份分布') {
+                data[`用户画像-${typeDisplay}`] = formatDistributionData(list, {
+                    decimals: 1,
+                    sortDesc: true
+                });
+                data['用户画像-地域占比TOP10-省份'] = formatDistributionData(list, {
+                    decimals: 1,
+                    sortDesc: true,
+                    limit: 10
+                });
+            } else {
+                // 其他分布：城市、兴趣、八大人群、设备等，保留1位小数并按占比降序
+                const distStr = formatDistributionData(list, {
+                    decimals: 1,
+                    sortDesc: true
+                });
+                data[`用户画像-${typeDisplay}`] = distStr;
             }
         }
-        return { success: false, message: '获取用户画像失败' };
+        
+        return { success: true, data };
     } catch (e) {
         return { success: false, message: e.message };
     }
@@ -1191,9 +1257,9 @@ async function getAuthorGlobalInfo(authorId, cookies) {
     const options = getRequestOptions(path, cookies);
     try {
         const response = await makeRequest(options);
-        if (response.statusCode !== 200) return { success: false, message: '获取达人概览失败' };
-        const result = JSON.parse(response.data);
-        if (!result.base_resp || result.base_resp.status_code !== 0) return { success: false, message: '获取达人概览失败' };
+        const checked = parseApiResponse(response, 'getAuthorGlobalInfo', '获取达人概览失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
         return {
             success: true,
             data: {
@@ -1213,13 +1279,14 @@ async function getAuthorTags(authorId, cookies) {
     const options = getRequestOptions(path, cookies);
     try {
         const response = await makeRequest(options);
-        if (response.statusCode !== 200) return { success: false, message: '获取达人标签失败' };
-        const result = JSON.parse(response.data);
-        if (!result.base_resp || result.base_resp.status_code !== 0) return { success: false, message: '获取达人标签失败' };
+        const checked = parseApiResponse(response, 'getAuthorTags', '获取达人标签失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
+        const curated = result.author_tags_detail?.is_curated;
         return {
             success: true,
             data: {
-                '精选达人': result.author_tags_detail?.is_curated ? '是' : '否'
+                '精选达人': (curated === true || String(curated) === '1') ? '是' : '否'
             }
         };
     } catch (e) {
@@ -1232,16 +1299,16 @@ async function getAuthorCpInfo(authorId, cookies) {
     const options = getRequestOptions(path, cookies);
     try {
         const response = await makeRequest(options);
-        if (response.statusCode !== 200) return { success: false, message: '获取预期成本失败' };
-        const result = JSON.parse(response.data);
-        if (!result.base_resp || result.base_resp.status_code !== 0) return { success: false, message: '获取预期成本失败' };
+        const checked = parseApiResponse(response, 'getAuthorCpInfo', '获取预期成本失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
         return {
             success: true,
             data: {
-                '预期CPE-21-60s': result.expect_cpe?.cpe_21_60 ?? '',
-                '预期CPE-60s以上': result.expect_cpe?.cpe_60 ?? '',
-                '预期CPM-21-60s': result.expect_cpm?.cpm_21_60 ?? '',
-                '预期CPM-60s以上': result.expect_cpm?.cpm_60 ?? '',
+                '预期CPE-21-60s': formatFenToYuan(result.expect_cpe?.cpe_21_60),
+                '预期CPE-60s以上': formatFenToYuan(result.expect_cpe?.cpe_60),
+                '预期CPM-21-60s': formatFenToYuan(result.expect_cpm?.cpm_21_60),
+                '预期CPM-60s以上': formatFenToYuan(result.expect_cpm?.cpm_60),
                 '预期播放量': result.expect_vv?.value ?? '',
                 '热门作品数': result.hot_item?.value ?? ''
             }
@@ -1256,9 +1323,9 @@ async function getOrderExperience(authorId, cookies, period = 30) {
     const options = getRequestOptions(path, cookies);
     try {
         const response = await makeRequest(options);
-        if (response.statusCode !== 200) return { success: false, message: '获取商单经验失败' };
-        const result = JSON.parse(response.data);
-        if (!result.base_resp || result.base_resp.status_code !== 0) return { success: false, message: '获取商单经验失败' };
+        const checked = parseApiResponse(response, 'getOrderExperience', '获取商单经验失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
         const industries = (result.order_experience_industries || []).map((item) => {
             const name = item.industry?.name || '';
             const rate = item.industry?.rate != null ? `${Math.round(item.industry.rate * 100)}%` : '';
@@ -1281,9 +1348,9 @@ async function getEcomProductList(authorId, cookies, timePeriod) {
     const names = (list) => (list || []).map((item) => item.product_name).filter(Boolean).join('、');
     try {
         const response = await makeRequest(options);
-        if (response.statusCode !== 200) return { success: false, message: '获取带货商品失败' };
-        const result = JSON.parse(response.data);
-        if (!result.base_resp || result.base_resp.status_code !== 0) return { success: false, message: '获取带货商品失败' };
+        const checked = parseApiResponse(response, 'getEcomProductList', '获取带货商品失败');
+        if (!checked.success) return checked;
+        const result = checked.result;
         return {
             success: true,
             data: {
@@ -1303,16 +1370,60 @@ async function collectBloggerData(authorId, cookies, selectedFields = {}) {
     
     const allData = { authorId };
     const errors = [];
+    const stepErrors = [];
+    let authExpired = false;
+    let rateLimited = false;
+    let consecutiveRateLimits = 0;
+    let abortedEarly = false;
+
+    const recordFailure = (apiName, result) => {
+        const message = `${apiName}: ${result.message || '未知错误'}`;
+        errors.push(message);
+        stepErrors.push({
+            step: apiName,
+            message,
+            retryable: !result.nonRetryable && !result.authExpired,
+            errorCode: result.errorCode
+        });
+        if (result.authExpired) {
+            authExpired = true;
+            abortedEarly = true;
+            return;
+        }
+        if (result.rateLimited) {
+            consecutiveRateLimits += 1;
+            if (consecutiveRateLimits >= 2) {
+                rateLimited = true;
+                abortedEarly = true;
+            }
+        }
+    };
     
+    const mergeData = (target, source) => {
+        if (!source || typeof source !== 'object') return;
+        for (const [key, value] of Object.entries(source)) {
+            const existing = target[key];
+            const hasExisting = existing !== undefined && existing !== null && existing !== '';
+            const incomingEmpty = value === undefined || value === null || value === '';
+            if (hasExisting && incomingEmpty) continue;
+            target[key] = value;
+        }
+    };
+
     // 辅助函数：执行API调用并合并结果
     const callApi = async (apiFunc, apiName, ...args) => {
+        if (abortedEarly) {
+            return { success: false, skipped: true };
+        }
         const result = await withRetry(() => apiFunc(...args), apiName);
         if (result.success && result.data) {
-            Object.assign(allData, result.data);
+            consecutiveRateLimits = 0;
+            mergeData(allData, result.data);
         } else if (!result.success) {
-            errors.push(`${apiName}: ${result.message || '未知错误'}`);
+            recordFailure(apiName, result);
+            if (abortedEarly) return result;
         }
-        await sleep(80);
+        await sleep(120 + Math.floor(Math.random() * 60));
         return result;
     };
     
@@ -1336,18 +1447,21 @@ async function collectBloggerData(authorId, cookies, selectedFields = {}) {
     await callApi(getAuthorCpInfo, 'getAuthorCpInfo', authorId, cookies);
     await callApi(getOrderExperience, 'getOrderExperience-30', authorId, cookies, 30);
     await callApi(getOrderExperience, 'getOrderExperience-90', authorId, cookies, 90);
-    {
+    if (!abortedEarly) {
         const linkResult = await withRetry(() => getLinkUserStruct(authorId, cookies), 'getLinkUserStruct');
         if (linkResult.success && linkResult.data) {
+            consecutiveRateLimits = 0;
             if (selectedFields['link-user']) {
-                Object.assign(allData, linkResult.data);
+                mergeData(allData, linkResult.data);
             } else {
                 allData['月深度用户数'] = linkResult.data['月深度用户数'] ?? '';
             }
         } else if (!linkResult.success) {
-            errors.push(`getLinkUserStruct: ${linkResult.message || '未知错误'}`);
+            recordFailure('getLinkUserStruct', linkResult);
         }
-        await sleep(80);
+        if (!abortedEarly) {
+            await sleep(120 + Math.floor(Math.random() * 60));
+        }
     }
     
     // 可选字段
@@ -1374,7 +1488,7 @@ async function collectBloggerData(authorId, cookies, selectedFields = {}) {
     }
     
     if (selectedFields['ecom-stat']) {
-        for (const period of [7, 30, 90]) {
+        for (const period of [7, 30]) {
             await callApi(getEcomStat, `getEcomStat-${period}`, authorId, cookies, period);
             await callApi(getEcomProductList, `getEcomProductList-${period}`, authorId, cookies, period);
         }
@@ -1417,16 +1531,25 @@ async function collectBloggerData(authorId, cookies, selectedFields = {}) {
     console.log(`[collectBloggerData] 采集完成，成功字段: ${Object.keys(allData).length - 1}，错误数: ${errors.length}`);
     
     return {
-        success: true, // 总是返回成功，即使有部分接口失败
+        success: !authExpired && !(abortedEarly && Object.keys(allData).length <= 1),
         data: allData,
         errors: errors,
-        hasErrors: errors.length > 0
+        stepErrors: stepErrors,
+        hasErrors: errors.length > 0,
+        authExpired,
+        rateLimited
     };
 }
 
 module.exports = {
     collectBloggerData,
     searchAuthorByDouyinUrl,
+    parseStringList,
+    parseApiResponse,
+    formatGender,
+    formatPercentFromInt,
+    formatFenToYuan,
+    formatDistributionData,
     getAuthorBaseInfo,
     getBusinessCardInfo,
     getMonthlyLinkCount,

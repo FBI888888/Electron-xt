@@ -48,13 +48,30 @@ const requestPage = (
           data += chunk;
         });
         response.on('end', () => {
+          if (response.headers['bdturing-verify'] || response.headers['x-vc-bdturing-parameters']) {
+            reject(new Error('触发星图风控验证，请稍后重试或切换账号'));
+            return;
+          }
+          if (String(response.headers['x-tt-agw-login'] ?? '') === '1' || response.statusCode === 401) {
+            reject(new Error('账号登录态已失效，请重新登录'));
+            return;
+          }
           try {
             const parsed = JSON.parse(data) as {
               authors?: Array<Record<string, unknown>>;
               base_resp?: { status_code?: number; status_message?: string };
             };
-            if (parsed.base_resp?.status_code && parsed.base_resp.status_code !== 0) {
-              reject(new Error(parsed.base_resp.status_message || '获取达人列表失败'));
+            const statusCode = parsed.base_resp?.status_code;
+            if (statusCode === 11001) {
+              reject(new Error('账号登录态已失效，请重新登录'));
+              return;
+            }
+            if (statusCode === 10003) {
+              reject(new Error(parsed.base_resp?.status_message || '当前星图账号权益等级不足，请切换已认证的高等级子账号'));
+              return;
+            }
+            if (statusCode && statusCode !== 0) {
+              reject(new Error(parsed.base_resp?.status_message || '获取达人列表失败'));
               return;
             }
             resolve(parsed.authors ?? []);
@@ -93,6 +110,11 @@ const mapAuthor = (author: Record<string, unknown>): BloggerRow | null => {
     Record<string, unknown>
   >);
   const price = (type: number): string => String(priceInfos.find((item) => Number(item.video_type) === type)?.price ?? '-');
+  const price60 = String(attrs.price_60 ?? (price(71) !== '-' ? price(71) : price(3)));
+  const fansGrowthRaw = Number(attrs.fans_increment_within_30d);
+  const fansGrowth30d = attrs.fans_increment_within_30d != null && attrs.fans_increment_within_30d !== '' && Number.isFinite(fansGrowthRaw)
+    ? String(Math.round(fansGrowthRaw))
+    : '-';
   return {
     id,
     avatarUrl: String(attrs.avatar_uri ?? ''),
@@ -103,7 +125,7 @@ const mapAuthor = (author: Record<string, unknown>): BloggerRow | null => {
     personalTags: Object.keys(tags).join('、'),
     contentTags: contentTags.slice(0, 5).join('、'),
     fans: Number(attrs.follower ?? 0),
-    fansGrowth30d: String(attrs.fans_increment_within_30d ?? '-'),
+    fansGrowth30d,
     playMedian: Number(attrs.vv_median_30d ?? 0),
     interactionMedian: Number(attrs.interaction_median_30d ?? 0),
     completionRate: attrs.play_over_rate_within_30d
@@ -117,7 +139,7 @@ const mapAuthor = (author: Record<string, unknown>): BloggerRow | null => {
     starIndex: String(attrs.link_star_index ?? '-'),
     spreadIndex: String(attrs.link_spread_index ?? '-'),
     shoppingIndex: String(attrs.link_shopping_index ?? '-'),
-    prices: [String(attrs.price_1_20 ?? price(1)), String(attrs.price_20_60 ?? price(2)), String(attrs.price_60 ?? price(3))],
+    prices: [String(attrs.price_1_20 ?? price(1)), String(attrs.price_20_60 ?? price(2)), price60],
   };
 };
 

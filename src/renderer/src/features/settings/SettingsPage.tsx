@@ -55,8 +55,8 @@ export const SettingsPage = () => {
           <div className="settings-section__heading">
             <span className="eyebrow">字段范围</span>
             <h2>采集字段</h2>
-            <p>基础信息、商业卡片、月连接用户、月涨粉率和报价始终采集</p>
-            <span className="locked-label"><LockKeyhole size={14} />5 项必采</span>
+            <p>基础信息、商业卡片、连接用户、涨粉率、报价、达人概览、精选标签、预期成本与商单经验始终采集</p>
+            <span className="locked-label"><LockKeyhole size={14} />基础必采</span>
           </div>
           <div className="field-matrix">
             {fieldGroups.map((group) => (
