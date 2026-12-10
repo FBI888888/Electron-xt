@@ -122,37 +122,105 @@ const requestJson = <T>(options: https.RequestOptions, signal?: AbortSignal): Pr
     request.end();
   });
 
+interface DemanderInfoResponse {
+  name?: string;
+  demander_name?: string;
+  customer_name?: string;
+  nick_name?: string;
+  grade?: number;
+  base_resp?: { status_code?: number; status_message?: string };
+}
+
+const pickDemanderName = (info: DemanderInfoResponse): string =>
+  (info.name || info.demander_name || info.customer_name || info.nick_name || '').trim();
+
+const fetchDemanderInfo = (cookies: string, signal?: AbortSignal): Promise<DemanderInfoResponse> => {
+  const starId = cookies.match(/(?:^|;\s*)possess_scene_star_id=(\d+)/)?.[1];
+  const path = starId ? `/gw/api/demander/information?demander_id=${starId}` : '/gw/api/demander/information';
+  return requestJson<DemanderInfoResponse>(
+    {
+      hostname: 'www.xingtu.cn',
+      port: 443,
+      path,
+      method: 'GET',
+      headers: {
+        accept: 'application/json, text/plain, */*',
+        'accept-language': 'zh-CN,zh;q=0.9',
+        'agw-js-conv': 'str',
+        referer: 'https://www.xingtu.cn/ad/creator/index',
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/143 Safari/537.36',
+        Cookie: cookies,
+        'x-login-source': '1',
+      },
+    },
+    signal,
+  );
+};
+
 export const createXingtuGateway = (): XingtuGateway => ({
   async checkAccount(cookies, signal) {
-    const response = await requestJson<{
-      name?: string;
-      grade?: number;
-      base_resp?: { status_code?: number; status_message?: string };
-    }>(
-      {
-        hostname: 'www.xingtu.cn',
-        port: 443,
-        path: '/gw/api/demander/grade_info',
-        method: 'GET',
-        headers: {
-          accept: 'application/json, text/plain, */*',
-          'accept-language': 'zh-CN,zh;q=0.9',
-          'agw-js-conv': 'str',
-          referer: 'https://www.xingtu.cn/ad/user-center/user/equities',
-          'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/143 Safari/537.36',
-          Cookie: cookies,
-          'x-login-source': '1',
+    let gradeError: Error;
+    try {
+      const response = await requestJson<{
+        name?: string;
+        grade?: number;
+        base_resp?: { status_code?: number; status_message?: string };
+      }>(
+        {
+          hostname: 'www.xingtu.cn',
+          port: 443,
+          path: '/gw/api/demander/grade_info',
+          method: 'GET',
+          headers: {
+            accept: 'application/json, text/plain, */*',
+            'accept-language': 'zh-CN,zh;q=0.9',
+            'agw-js-conv': 'str',
+            referer: 'https://www.xingtu.cn/ad/user-center/user/equities',
+            'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/143 Safari/537.36',
+            Cookie: cookies,
+            'x-login-source': '1',
+          },
         },
-      },
-      signal,
-    );
-    if (response.base_resp?.status_code !== 0) {
+        signal,
+      );
+      if (response.base_resp?.status_code === 0) {
+        let nickname = (response.name ?? '').trim();
+        const grade = response.grade ?? 0;
+        if (!nickname) {
+          try {
+            const info = await fetchDemanderInfo(cookies, signal);
+            if (info.base_resp?.status_code === 0) nickname = pickDemanderName(info);
+          } catch {
+            // Keep empty nickname if fallback endpoint is unavailable.
+          }
+        }
+        return { nickname, grade };
+      }
       if (response.base_resp?.status_code === 11001) {
         throw new XingtuApiError('AUTH_EXPIRED', response.base_resp.status_message || '账号登录态已失效，请重新登录');
       }
       throw new Error(response.base_resp?.status_message || '账号验证失败');
+    } catch (error) {
+      if (error instanceof XingtuApiError && (error.code === 'AUTH_EXPIRED' || error.code === 'RATE_LIMITED')) {
+        throw error;
+      }
+      gradeError = error instanceof Error ? error : new Error(String(error));
     }
-    return { nickname: response.name ?? '', grade: response.grade ?? 0 };
+
+    try {
+      const info = await fetchDemanderInfo(cookies, signal);
+      if (info.base_resp?.status_code === 0) {
+        return { nickname: pickDemanderName(info), grade: Number(info.grade) || 1 };
+      }
+      if (info.base_resp?.status_code === 11001) {
+        throw new XingtuApiError('AUTH_EXPIRED', info.base_resp.status_message || '账号登录态已失效，请重新登录');
+      }
+    } catch (fallbackError) {
+      if (fallbackError instanceof XingtuApiError && fallbackError.code === 'AUTH_EXPIRED') {
+        throw fallbackError;
+      }
+    }
+    throw gradeError ?? new Error('账号验证失败');
   },
 
   async searchAuthor(url, cookies, signal) {

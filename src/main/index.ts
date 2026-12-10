@@ -27,7 +27,7 @@ const bootstrap = async (): Promise<void> => {
   Menu.setApplicationMenu(null);
   const userData = app.getPath('userData');
   const database = openDatabase(join(userData, 'xingtu-snapshots.sqlite'));
-  const repository = new ApplicationRepository(database, createCredentialVault());
+  const repository = new ApplicationRepository(database, createCredentialVault(userData));
   await migrateLegacyData({
     database,
     repository,
